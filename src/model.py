@@ -276,6 +276,49 @@ def qgcn_enhance_layer_new_batched(inputs, strong, inits, w_pre, agg, w_post):
     ]
 
 
+class ClassicalStarLayer(nn.Module):
+    """
+    Classical control for the star PQC: same input, same output size, same place in the
+    pipeline, and a parameter count matched to the PQC it replaces.
+
+    Input : [B, (2k + 1) * 2]  rows = [edge_0..edge_{k-1}, center, neigh_0..neigh_{k-1}]
+            (the same encoding angles the PQC receives; k may differ between calls)
+    Output: [B, out_dim] in (-1, 1), like expectation values
+
+        m_i = tanh(W_msg [edge_i, neigh_i] + b_msg)        shared over neighbors, width h
+        out = tanh(W_upd [center, sum_i m_i] + b_upd)
+
+    h is the width whose parameter count 5h + (2 + h) * out_dim + out_dim is closest to
+    `target_params` (h = 1 gives 17 for out_dim = 3: exactly the new AGG circuit).
+    """
+
+    def __init__(self, out_dim, target_params, feat_dim=2):
+        super().__init__()
+        self.feat_dim = feat_dim
+
+        def count(h):
+            return (2 * feat_dim * h + h) + ((feat_dim + h) * out_dim + out_dim)
+
+        h = 1
+        while abs(count(h + 1) - target_params) < abs(count(h) - target_params):
+            h += 1
+        self.msg = nn.Linear(2 * feat_dim, h)
+        self.upd = nn.Linear(feat_dim + h, out_dim)
+
+    def forward(self, inputs):
+        if inputs.ndim == 1:
+            inputs = inputs.unsqueeze(0)
+        batch_size = inputs.shape[0]
+        rows = inputs.shape[1] // self.feat_dim
+        k = (rows - 1) // 2
+        x = inputs.reshape(batch_size, rows, self.feat_dim)
+
+        edges, center, neighbors = x[:, :k], x[:, k], x[:, k + 1:]
+        messages = torch.tanh(self.msg(torch.cat([edges, neighbors], dim=-1)))   # [B, k, h]
+        aggregated = messages.sum(dim=1)                                         # [B, h]
+        return torch.tanh(self.upd(torch.cat([center, aggregated], dim=-1)))     # [B, out_dim]
+
+
 def small_normal_init(tensor):
     return torch.nn.init.normal_(tensor, mean=0.0, std=0.1)
 
@@ -1073,8 +1116,13 @@ class QGNNGraphClassifier_Batched(nn.Module):
         new_agg=False,
         no_pad=False,
         norm='layer',
+        classical_control=False,
     ):
         super().__init__()
+        # classical_control=True -> every PQC is replaced by a ClassicalStarLayer with a matched
+        # parameter count; everything else (input MLPs, star sampling, encoding angles, update MLP,
+        # norm, readout) is unchanged. Real neighbors only: no padding in this mode.
+        self.classical_control = classical_control
         # norm applied to the update before the residual sum: h = norm(update) + h
         #   'layer' -> nn.LayerNorm(2)   (default; over 2 features it keeps only the sign of a - b)
         #   'batch' -> nn.BatchNorm1d(2) (per feature, across the nodes of the batch)
@@ -1130,13 +1178,22 @@ class QGNNGraphClassifier_Batched(nn.Module):
         self.norms = nn.ModuleDict()
 
         q_layer_fn = qgcn_enhance_layer_new_batched if self.new_agg else qgcn_enhance_layer_batched
+        # number of trainable parameters of one PQC layer (target for the classical control)
+        pqc_params = sum(int(torch.Size(shape).numel()) for shape in w_shapes.values())
         for i in range(self.hop_neighbor):
-            qnode = qml.QNode(q_layer_fn, q_dev, interface="torch")
-            self.qconvs[f"lay{i+1}"] = qml.qnn.TorchLayer(
-                qnode=qnode,
-                weight_shapes=w_shapes,
-                init_method=uniform_pi_init,
-            )
+            if self.classical_control:
+                self.qconvs[f"lay{i+1}"] = ClassicalStarLayer(
+                    out_dim=self.pqc_out,
+                    target_params=pqc_params,
+                    feat_dim=self.pqc_dim,
+                )
+            else:
+                qnode = qml.QNode(q_layer_fn, q_dev, interface="torch")
+                self.qconvs[f"lay{i+1}"] = qml.qnn.TorchLayer(
+                    qnode=qnode,
+                    weight_shapes=w_shapes,
+                    init_method=uniform_pi_init,
+                )
 
             self.upds[f"lay{i+1}"] = MLP(
                 [self.pqc_dim + self.pqc_out, hidden_dim, self.pqc_dim],
@@ -1168,61 +1225,78 @@ class QGNNGraphClassifier_Batched(nn.Module):
             edge_ids = edge_ids[perm]
         return neighbor_ids, edge_ids
 
+    def _star_slots(self, edge_index):
+        """
+        Star layout of every center (node with at least one incoming edge), without a
+        Python loop over the nodes.
+
+        Returns
+          centers   [C]     center node ids, ascending
+          slot_edge [C, K]  edge id sitting in each neighbor slot, -1 for an empty slot
+          num_real  [C]     number of real neighbors of each center (<= K)
+
+        Same result as visiting the centers one by one: neighbors keep their edge order;
+        a center with more than K neighbors keeps K of them, drawn with torch.randperm,
+        one call per such center in ascending center order (same random stream as the
+        per-center version, so results for a given seed do not change).
+        """
+        K = self.max_neighbors
+        dst = edge_index[:, 1].long()
+        device = dst.device
+        num_edges = dst.numel()
+        if num_edges == 0:
+            empty = torch.empty(0, dtype=torch.long, device=device)
+            return empty, torch.empty((0, K), dtype=torch.long, device=device), empty
+
+        order = torch.argsort(dst, stable=True)                       # edges grouped by center, edge order kept
+        centers, degree = torch.unique_consecutive(dst[order], return_counts=True)
+        start = torch.cumsum(degree, dim=0) - degree                  # first sorted position of each center
+        row = torch.repeat_interleave(torch.arange(centers.numel(), device=device), degree)
+        pos = torch.arange(num_edges, device=device) - start[row]     # rank of the edge inside its star
+
+        slot_edge = torch.full((centers.numel(), K), -1, dtype=torch.long, device=device)
+        keep = degree[row] <= K
+        slot_edge[row[keep], pos[keep]] = order[keep]
+
+        # Neighbor sampling: only the centers with more than K neighbors are visited.
+        crowded = torch.nonzero(degree > K, as_tuple=False).view(-1).tolist()
+        if crowded:
+            degree_list, start_list = degree.tolist(), start.tolist()
+            for c in crowded:
+                perm = torch.randperm(degree_list[c], device=device)[:K]
+                slot_edge[c] = order[start_list[c] + perm]
+
+        return centers, slot_edge, degree.clamp(max=K)
+
     def _build_q_inputs_batch(self, node_features, edge_features, edge_index):
         """
-        Build fixed-size inputs cho PQC.
-        Mỗi center -> 1 sample có cùng flat_dim.
+        Build fixed-size inputs cho PQC (zero-padded).
+        Mỗi center -> 1 sample [K edge rows ; 1 center row ; K neighbor rows], cùng flat_dim.
         """
-        device = node_features.device
-        dtype = node_features.dtype
-
-        dst_indices = torch.unique(edge_index[:, 1])
-
-        batched_inputs = []
-        centers = []
-
-        for center in dst_indices:
-            center = center.long()
-
-            neighbor_mask = (edge_index[:, 1] == center)
-            neighbor_ids = edge_index[:, 0][neighbor_mask].long()
-            edge_ids = torch.nonzero(neighbor_mask, as_tuple=False).view(-1).long()
-
-            if neighbor_ids.numel() == 0:
-                continue
-
-            neighbor_ids, edge_ids = self.sampling_neighbors(neighbor_ids, edge_ids)
-
-            # edge features: [K, 2]
-            e_feat = torch.zeros(
-                (self.max_neighbors, self.pqc_dim),
-                device=device,
-                dtype=dtype,
-            )
-            e_feat[:edge_ids.numel()] = edge_features[edge_ids]
-
-            # center feature: [1, 2]
-            center_feat = node_features[center].unsqueeze(0)
-
-            # neighbor features: [K, 2]
-            n_feat = torch.zeros(
-                (self.max_neighbors, self.final_dim),
-                device=device,
-                dtype=dtype,
-            )
-            n_feat[:neighbor_ids.numel()] = node_features[neighbor_ids]
-
-            # [K edge rows ; 1 center row ; K neighbor rows]
-            sample_inputs = torch.cat([e_feat, center_feat, n_feat], dim=0)
-            batched_inputs.append(sample_inputs.flatten())
-            centers.append(center)
-
-        if len(batched_inputs) == 0:
+        centers, slot_edge, _ = self._star_slots(edge_index)
+        if centers.numel() == 0:
             return None, None
 
-        q_inputs_batch = torch.stack(batched_inputs, dim=0)  # [B, flat_dim]
-        center_ids = torch.stack(centers, dim=0).long()      # [B]
-        return q_inputs_batch, center_ids
+        src = edge_index[:, 0].long()
+        valid = slot_edge >= 0
+        safe = slot_edge.clamp(min=0)
+
+        # One extra all-zero row at the end of each feature table stands for an empty slot.
+        edge_table = torch.cat([edge_features.to(node_features.dtype),
+                                node_features.new_zeros((1, edge_features.shape[1]))], dim=0)
+        node_table = torch.cat([node_features, node_features.new_zeros((1, node_features.shape[1]))], dim=0)
+        edge_idx = torch.where(valid, slot_edge, torch.full_like(slot_edge, edge_features.shape[0]))
+        neigh_idx = torch.where(valid, src[safe], torch.full_like(slot_edge, node_features.shape[0]))
+
+        q_inputs_batch = torch.cat(
+            [
+                edge_table[edge_idx],                    # [C, K, 2]
+                node_features[centers].unsqueeze(1),     # [C, 1, 2]
+                node_table[neigh_idx],                   # [C, K, 2]
+            ],
+            dim=1,
+        ).reshape(centers.numel(), -1)                   # [C, (2K + 1) * 2]
+        return q_inputs_batch, centers
 
     def _build_q_inputs_grouped(self, node_features, edge_features, edge_index):
         """
@@ -1232,43 +1306,23 @@ class QGNNGraphClassifier_Batched(nn.Module):
 
         Returns: list of (q_inputs_batch, center_ids), một phần tử cho mỗi k có mặt.
         """
-        dst_indices = torch.unique(edge_index[:, 1])
+        centers, slot_edge, num_real = self._star_slots(edge_index)
+        src = edge_index[:, 0].long()
 
-        inputs_by_k = {}
-        centers_by_k = {}
-
-        for center in dst_indices:
-            center = center.long()
-
-            neighbor_mask = (edge_index[:, 1] == center)
-            neighbor_ids = edge_index[:, 0][neighbor_mask].long()
-            edge_ids = torch.nonzero(neighbor_mask, as_tuple=False).view(-1).long()
-
-            if neighbor_ids.numel() == 0:
-                continue
-
-            neighbor_ids, edge_ids = self.sampling_neighbors(neighbor_ids, edge_ids)
-            k = neighbor_ids.numel()
-
-            # [k edge rows ; 1 center row ; k neighbor rows]
-            sample_inputs = torch.cat(
+        groups = []
+        for k in torch.unique(num_real).tolist():        # ascending k
+            rows = torch.nonzero(num_real == k, as_tuple=False).view(-1)
+            edge_ids = slot_edge[rows, :k]               # [B_k, k]
+            q_inputs = torch.cat(
                 [
-                    edge_features[edge_ids],
-                    node_features[center].unsqueeze(0),
-                    node_features[neighbor_ids],
+                    edge_features[edge_ids],                     # [B_k, k, 2]
+                    node_features[centers[rows]].unsqueeze(1),   # [B_k, 1, 2]
+                    node_features[src[edge_ids]],                # [B_k, k, 2]
                 ],
-                dim=0,
-            )
-            inputs_by_k.setdefault(k, []).append(sample_inputs.flatten())
-            centers_by_k.setdefault(k, []).append(center)
-
-        return [
-            (
-                torch.stack(inputs_by_k[k], dim=0),          # [B_k, (2k + 1) * 2]
-                torch.stack(centers_by_k[k], dim=0).long(),  # [B_k]
-            )
-            for k in sorted(inputs_by_k)
-        ]
+                dim=1,
+            ).reshape(rows.numel(), -1)                  # [B_k, (2k + 1) * 2]
+            groups.append((q_inputs, centers[rows]))
+        return groups
 
     def encode_nodes(self, node_feat, edge_attr, edge_index):
         """
@@ -1304,7 +1358,7 @@ class QGNNGraphClassifier_Batched(nn.Module):
 
             updates_node = torch.zeros_like(node_features)
 
-            if self.no_pad:
+            if self.no_pad or self.classical_control:
                 # one batch per number of real neighbors, no padding
                 groups = self._build_q_inputs_grouped(
                     node_features=node_angles,

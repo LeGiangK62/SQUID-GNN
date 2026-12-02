@@ -1,0 +1,16 @@
+{
+  "indices": [
+    17,
+    14,
+    6,
+    9,
+    41
+  ],
+  "labels": [
+    "low-margin class 0",
+    "low-margin class 1",
+    "misclassified",
+    "medium-margin control",
+    "highest-margin control"
+  ]
+}

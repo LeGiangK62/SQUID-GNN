@@ -39,7 +39,7 @@ param_file = os.path.join(result_dir, 'log', f"{timestamp}_model_parameters.txt"
 grad_file = os.path.join(result_dir, 'log', f"{timestamp}_model_gradients.txt")
 
 
-def get_args():
+def build_parser():
     parser = argparse.ArgumentParser(description="Train QGNN on graph data")
     parser.add_argument('--dataset', type=str, default='MUTAG', help='Dataset name (e.g., MUTAG, ENZYMES, CORA)')
     # Sizes for the legacy paths only (node classification, ZINC, OGB through main.py).
@@ -72,8 +72,26 @@ def get_args():
     parser.add_argument('--fold', type=int, default=0, help='kfold only: which fold a single run uses as test set')
     parser.add_argument('--patience', type=int, default=30,
                         help='Early stopping: stop after this many epochs without a better validation metric')
+    parser.add_argument('--select_metric', type=str, default='acc', choices=['acc', 'loss'],
+                        help='Validation metric that picks the epoch (and drives early stopping): '
+                             'acc = highest accuracy, ties broken by lower loss; loss = lowest loss')
     parser.add_argument('--num_seeds', type=int, default=5,
                         help='--results in holdout mode: number of runs, with seeds seed, seed+1, ...')
+    parser.add_argument('--device', type=str, default='auto', choices=['auto', 'cpu', 'cuda'],
+                        help='Where the model runs. auto = cuda if available (old behaviour). The star-based '
+                             'models (qgnn, control) are usually faster on cpu. Set OMP_NUM_THREADS to limit cpu threads.')
+    parser.add_argument('--fold_ids', type=int, nargs='+', default=None,
+                        help='kfold with --results: run only these folds in this process, so that folds can run in '
+                             'parallel processes. Every fold is saved on its own; the summary JSON is written by the '
+                             'process that finishes last, once all folds exist.')
+    parser.add_argument('--node_feat', type=str, default='default', choices=['default', 'degree'],
+                        help="TUDataset graph path. default = the dataset's own node features (REDDIT-BINARY has none: "
+                             "constant 1). degree = one-hot node degree clipped at --degree_cap (REDDIT-BINARY only).")
+    parser.add_argument('--degree_cap', type=int, default=128,
+                        help='--node_feat degree: all degrees above this value share one bin')
+    parser.add_argument('--dropout', type=float, default=None,
+                        help='Classical graph baselines (gin, gcn, gat, sage, trans) on the TUDataset graph path: dropout '
+                             'probability. Default: the value built into each model.')
 
 
     # Debug options
@@ -88,6 +106,23 @@ def get_args():
                              'report mean/std of the test metric at the best-validation epoch, saved as JSON. '
                              'Legacy paths: old behaviour.')
     parser.add_argument('--no_Edge', action='store_true', default=False, help='Omit edge attributes')
+    parser.add_argument('--tag', type=str, default=None,
+                        help='Label of an auxiliary experiment (depth study, checkpoint run, ...). Part of the config, so the '
+                             'run gets its own summary file and never overwrites the untagged one; also added to the names '
+                             'of the curve / checkpoint files.')
+    parser.add_argument('--num_threads', type=int, default=None,
+                        help='CPU threads. Training results depend on the thread count (floating-point summation order), '
+                             'so the protocol fixes it: 4 for every SQUID / classical-control run. Must equal the '
+                             'environment variable OMP_NUM_THREADS; also passed to torch.set_num_threads. Stored in the '
+                             'config of the result file when given.')
+    parser.add_argument('--log_grad', action='store_true',
+                        help='TUDataset graph path, opt-in: after every epoch log the full training loss and ||grad L||^2 '
+                             '(eval mode), and every --log_grad_every epochs the per-graph gradient of the circuit '
+                             'parameters. Written to ../results/diagnostics/. Does not change training.')
+    parser.add_argument('--log_grad_every', type=int, default=5)
+    parser.add_argument('--log_dirichlet', action='store_true',
+                        help='TUDataset graph path, opt-in: Dirichlet energy of the node embeddings after every layer, at '
+                             'the best-validation weights, on the train and test graphs. Stored in the summary JSON.')
     parser.add_argument('--count_params', action='store_true', help='Print number of model parameters and exit')
     parser.add_argument('--criterion', type=str, default='crossentropy',
                         choices=['crossentropy', 'MSE', 'BCE', 'L1', 'NLL'],
@@ -95,21 +130,43 @@ def get_args():
     
     # For switching between models
     parser.add_argument('--model', type=str, default='qgnn', 
-                        choices=['qgnn', 'handcraft', 'gin', 'gcn', 'gat', 'sage', 'trans', 'hqgnn'],
-                        help="Which model to run"
+                        choices=['qgnn', 'control', 'handcraft', 'gin', 'gcn', 'gat', 'sage', 'trans', 'hqgnn', 'egoqgnn'],
+                        help="Which model to run. 'control' (graph task) = the qgnn pipeline with every PQC "
+                             "replaced by a parameter-matched classical layer; takes the same --new_agg / --norm flags."
                         )
     parser.add_argument('--graphlet_size', type=int, default=10)
+    parser.add_argument('--ego_mapping', choices=['scalar', 'onehot'], default=argparse.SUPPRESS)
+    parser.add_argument('--ego_readout', choices=['poles', 'entropy'], default=argparse.SUPPRESS)
     parser.add_argument('--new_agg', action='store_true',
                         help='qgnn model (graph and node): use the new AGG circuit (W_pre -> [Rot + CNOT] per neighbor -> W_post)')
     parser.add_argument('--no_pad', action='store_true',
                         help='qgnn model (graph and node), needs --new_agg: nodes with fewer neighbors than the subgraph size '
                              'run a smaller circuit instead of being zero-padded')
+    parser.add_argument('--grad_clip', type=float, default=None,
+                        help='TUDataset graph path: clip the global gradient norm to this value (default: no clipping)')
     parser.add_argument('--norm', type=str, default='layer', choices=['layer', 'batch', 'none'],
                         help='qgnn model (graph and node): norm applied to the node update before the residual sum '
                              '(layer = LayerNorm(2), batch = BatchNorm1d(2), none = no norm)')
 
-    
-    return parser.parse_args()
+
+    return parser
+
+
+def apply_num_threads(args):
+    """--num_threads: checks OMP_NUM_THREADS (read by OpenMP when torch is imported) and sets the torch thread count."""
+    n = getattr(args, 'num_threads', None)
+    if n is None:
+        return
+    env = os.environ.get('OMP_NUM_THREADS')
+    if env != str(n):
+        raise SystemExit(f"--num_threads {n} needs OMP_NUM_THREADS={n} in the environment (found {env!r}).")
+    torch.set_num_threads(n)
+    if torch.get_num_threads() != n:
+        raise SystemExit(f"torch uses {torch.get_num_threads()} threads, expected {n}.")
+
+
+def get_args():
+    return build_parser().parse_args()
 
 
 def make_quantum_config(args):
@@ -118,9 +175,17 @@ def make_quantum_config(args):
     args.node_qubit = args.graphlet_size
     edge_qubit = args.node_qubit - 1
     n_qubits = args.node_qubit + edge_qubit
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    requested = getattr(args, 'device', 'auto')
+    if requested == 'auto':
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        if requested == 'cuda' and not torch.cuda.is_available():
+            raise SystemExit("--device cuda was requested but CUDA is not available.")
+        device = torch.device(requested)
+    if args.model == 'egoqgnn':
+        return None, {}, device  # ego circuits have one wire per node and their own U_cov
     q_dev = qml.device("default.qubit", wires=n_qubits + aux_qubit) # number of ancilla qubits
-    print(f'Quantum device: {n_qubits} qubit - {q_dev}')
+    print(f'Quantum device: {n_qubits} qubit - {q_dev} | torch device: {device}')
 
     # PQC weight shape settings
     w_shapes_dict = {
@@ -139,7 +204,7 @@ def make_quantum_config(args):
         # 'update': (args.graphlet_size, args.num_ent_layers-1, 4, 3),
         # 'twodesign': (0, args.num_ent_layers, 1, 2)
     }
-    if args.new_agg and args.model == 'qgnn':
+    if args.new_agg and args.model in ('qgnn', 'control'):
         # New AGG circuit (graph and node qgnn models): no `update`, no auxiliary qubit
         w_shapes_dict = {
             'inits': (args.num_ent_layers, 4),
@@ -155,7 +220,8 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 node_input_dim, edge_input_dim, num_classes):
     """Construct the model selected by --model for a graph or node task (not yet moved to `device`)."""
     if task_type == 'graph':
-        if args.model == 'qgnn':
+        if args.model in ('qgnn', 'control'):
+            # 'control': same star pipeline, every PQC replaced by a parameter-matched classical layer
             model = QGNNGraphClassifier(
                 q_dev=q_dev,
                 w_shapes=w_shapes_dict,
@@ -168,8 +234,15 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 one_hot=0,
                 new_agg=args.new_agg,
                 no_pad=args.no_pad,
-                norm=args.norm
+                norm=args.norm,
+                classical_control=(args.model == 'control')
             )
+        elif args.model == 'egoqgnn':
+            if args.dataset.upper() != 'MUTAG' or num_classes != 2:
+                raise ValueError("This egoQGNN reimplementation targets binary MUTAG with categorical atom labels.")
+            from ego_qgnn import EgoQGNN
+            model = EgoQGNN(args.num_gnn_layers, args.graphlet_size, getattr(args, 'ego_mapping', 'scalar'),
+                            getattr(args, 'ego_readout', 'poles'), node_input_dim)
         elif args.model == 'hqgnn':
             from baseline import HQGNN_Graph
             model = HQGNN_Graph(
@@ -196,6 +269,7 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 hidden_channels=args.hidden_channels,
                 out_channels=num_classes,
                 num_layers=args.num_gnn_layers,
+                dropout=getattr(args, 'dropout', None),
             )
         elif args.model == 'gcn':
             from baseline import GCN_Graph
@@ -204,6 +278,7 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 hidden_channels=args.hidden_channels,
                 out_channels=num_classes,
                 num_layers=args.num_gnn_layers,
+                dropout=getattr(args, 'dropout', None),
             )
         elif args.model == 'gat':
             from baseline import GAT_Graph
@@ -213,6 +288,7 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 out_channels=num_classes,
                 num_layers=args.num_gnn_layers,
                 heads=8,
+                dropout=getattr(args, 'dropout', None),
             )
         elif args.model == 'sage':
             from baseline import GraphSAGE_Graph
@@ -220,7 +296,8 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 in_channels=node_input_dim,
                 hidden_channels=args.hidden_channels,
                 out_channels=num_classes,
-                num_layers=args.num_gnn_layers
+                num_layers=args.num_gnn_layers,
+                dropout=getattr(args, 'dropout', None),
             )
         elif args.model == 'trans':
             from baseline import Transformer_Graph
@@ -230,6 +307,7 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
                 out_channels=num_classes,
                 num_layers=args.num_gnn_layers,
                 heads=8,
+                dropout=getattr(args, 'dropout', None),
             )
         else:
             raise ValueError(f"Unsupported model for graph task: {args.model}")
@@ -319,6 +397,14 @@ def build_model(args, task_type, het_node_type, dataset, q_dev, w_shapes_dict, d
 
 
 def print_param_count(model, args):
+    if args.model == 'egoqgnn':
+        supervised = model.weights.numel()
+        quantum = supervised + model.mapping.numel()
+        classical = model.references.numel() if model.references is not None else 0
+        print(f"Model: egoQGNN (reimplementation)\nTotal parameters:     {quantum + classical}\n"
+              f"  Quantum parameters: {quantum} ({supervised} supervised, {model.mapping.numel()} mapping)\n"
+              f"  Classical parameters: {classical}\nTrainable parameters: {supervised + classical} during supervised training")
+        return
     quantum_params = 0
     classical_params = 0
     for module in model.modules():
@@ -484,7 +570,7 @@ def main_legacy(args):
     if args.continue_train or args.pre_train is None:
         if task_type == 'graph':
             for epoch in range(args.epochs):
-                train_graph(model, optimizer, train_loader, criterion, device)
+                train_graph(model, optimizer, train_loader, criterion, device, grad_clip=getattr(args, 'grad_clip', None))
                 train_loss, train_acc, f1_train = test_graph(model, train_loader, criterion, device, num_classes)
                 test_loss, test_acc, f1_test = test_graph(model, test_loader, criterion, device, num_classes)
                 scheduler.step()
@@ -635,19 +721,26 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
 
 
-def _is_better(val_acc, val_loss, best):
-    """Validation-only selection rule: higher accuracy, ties broken by lower loss."""
+def _is_better(val_acc, val_loss, best, metric='acc'):
+    """
+    Validation-only selection rule.
+      'acc':  higher accuracy, ties broken by lower loss
+      'loss': lower loss
+    """
     if best is None:
         return True
+    if metric == 'loss':
+        return val_loss < best['val_loss']
     if val_acc != best['val_acc']:
         return val_acc > best['val_acc']
     return val_loss < best['val_loss']
 
 
-def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
+def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device, save_curves=True):
     """
     One training run on a TUDataset with the split (dataset, seed, split_mode, fold).
     Returns a dict with the metrics at the best-validation epoch (None for --count_params).
+    save_curves=False skips the per-epoch .npz file (used by the hyperparameter search).
     """
     set_seed(seed)
 
@@ -662,6 +755,8 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
         test_frac=args.test_frac,
         batch_size=args.batch_size,
         split_dir=os.path.join(result_dir, 'splits'),
+        node_feat=getattr(args, 'node_feat', 'default'),
+        degree_cap=getattr(args, 'degree_cap', 128),
     )
 
     node_input_dim = dataset[0].x.shape[1] if dataset[0].x is not None else 0
@@ -679,15 +774,27 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
         print_param_count(model, args)
         return None
 
+    if args.model == 'egoqgnn':
+        model.prepare_training(train_loader.dataset, lr=args.lr)
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.step_size, gamma=args.gamma)
     criterion = make_criterion(args)
 
     run_tag = f"seed{seed}" + (f"_fold{fold}" if args.split_mode == 'kfold' else "")
     result_base = f"{timestamp}_{args.model}_{args.graphlet_size}_{args.epochs}_{args.lr}_{run_tag}"
+    if getattr(args, 'tag', None):      # tagged runs: config hash in the name, so runs started in the same second cannot collide
+        result_base += f"_{args.tag}_{tu_config(args)[1]}"
     plot_train_path = os.path.join(result_dir, 'fig', f"{args.dataset.lower()}_plot_{result_base}_train.png")
     npz_path = os.path.join(result_dir, 'train_plot', f"{args.dataset.lower()}_data_{result_base}.npz")
     model_save = os.path.join(result_dir, 'model', f"{args.dataset.lower()}_model_{result_base}.pt")
+    log_grad = getattr(args, 'log_grad', False)
+    diag_path = os.path.join(result_dir, 'diagnostics', f"{args.dataset.lower()}_grad_{result_base}.npz")
+    if log_grad:
+        import diagnostics
+        os.makedirs(os.path.dirname(diag_path), exist_ok=True)
+        diag = {k: [] for k in ('epoch', 'loss', 'grad_sq', 'grad_sq_quantum', 'grad_sq_classical')}
+        diag_pg = {k: [] for k in ('pg_epoch', 'pg_grad', 'pg_loss')}
+        diag_nodes = None
 
     print(f"\n ===={timestamp} | {run_tag}==== ")
     print(f"Training model {args.model} on {args.dataset} - {num_classes} classes, graphlet size {args.graphlet_size}, "
@@ -710,7 +817,7 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
     start = time.time()
 
     for epoch in range(args.epochs):
-        train_graph(model, optimizer, train_loader, criterion, device)
+        train_graph(model, optimizer, train_loader, criterion, device, grad_clip=getattr(args, 'grad_clip', None))
         train_loss, train_acc, _ = test_graph(model, train_loader, criterion, device, num_classes)
         val_loss, val_acc, _ = test_graph(model, val_loader, criterion, device, num_classes)
         test_loss, test_acc, _ = test_graph(model, test_loader, criterion, device, num_classes)
@@ -720,7 +827,7 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
             hist[key].append(value)
 
         # Model selection: validation only
-        if _is_better(val_acc, val_loss, best):
+        if _is_better(val_acc, val_loss, best, args.select_metric):
             best = {
                 'best_epoch': epoch + 1,
                 'train_acc': train_acc, 'train_loss': train_loss,
@@ -731,18 +838,37 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
             if args.save_model:
                 save_checkpoint(model, optimizer, model_save)
 
-        np.savez_compressed(
-            npz_path,
-            epoch=np.arange(1, epoch + 2),
-            train_losses=np.array(hist['train_losses']),
-            val_losses=np.array(hist['val_losses']),
-            test_losses=np.array(hist['test_losses']),
-            train_accs=np.array(hist['train_accs']),
-            val_accs=np.array(hist['val_accs']),
-            test_accs=np.array(hist['test_accs']),
-            best_val_epoch=best['best_epoch'],
-            test_acc_at_best_val=best['test_acc'],
-        )
+        if log_grad:      # eval mode, RNG state restored: the training trajectory is not affected
+            every = max(1, getattr(args, 'log_grad_every', 5))
+            with_pg = (epoch == 0) or ((epoch + 1) % every == 0)
+            d = diagnostics.grad_diagnostics(model, train_loader.dataset, criterion, device, per_graph=with_pg,
+                                             batch_size=args.batch_size)
+            diag['epoch'].append(epoch + 1)
+            for k in ('loss', 'grad_sq', 'grad_sq_quantum', 'grad_sq_classical'):
+                diag[k].append(d[k])
+            if 'pg_grad' in d:
+                diag_pg['pg_epoch'].append(epoch + 1); diag_pg['pg_grad'].append(d['pg_grad']); diag_pg['pg_loss'].append(d['pg_loss'])
+                diag_nodes = d['pg_nodes']
+            np.savez_compressed(diag_path, **{k: np.array(v) for k, v in diag.items()},
+                                **{k: np.array(v) for k, v in diag_pg.items()},
+                                pg_nodes=np.array([] if diag_nodes is None else diag_nodes),
+                                seed=seed, fold=-1 if fold is None else fold,
+                                note='eval-mode full training set; loss = mean CE; grad_sq = ||grad L||^2; '
+                                     'pg_grad[e, g, :] = gradient of the loss of training graph g w.r.t. the circuit parameters')
+
+        if save_curves:
+            np.savez_compressed(
+                npz_path,
+                epoch=np.arange(1, epoch + 2),
+                train_losses=np.array(hist['train_losses']),
+                val_losses=np.array(hist['val_losses']),
+                test_losses=np.array(hist['test_losses']),
+                train_accs=np.array(hist['train_accs']),
+                val_accs=np.array(hist['val_accs']),
+                test_accs=np.array(hist['test_accs']),
+                best_val_epoch=best['best_epoch'],
+                test_acc_at_best_val=best['test_acc'],
+            )
 
         if args.gradient:
             with open(param_file, "a") as f_param:
@@ -795,70 +921,74 @@ def run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device):
 
     summary = {'seed': seed, 'fold': fold if args.split_mode == 'kfold' else None}
     summary.update(best)
+    if args.model == 'egoqgnn' and getattr(args, 'ego_mapping', None) == 'onehot':
+        model.eval()
+        predictions = []
+        with torch.no_grad():
+            for data in test_loader:
+                data = data.to(device)
+                predictions.extend(model(data.x, data.edge_attr, data.edge_index, data.batch).argmax(1).tolist())
+        summary['test_graph_indices'] = split['test']
+        summary['test_predictions'] = predictions
+        summary['frozen_mapping'] = model.mapping.detach().cpu().tolist()
+    if getattr(args, 'log_dirichlet', False):      # at the best-validation weights (loaded above)
+        import diagnostics
+        summary['dirichlet'] = {'train': diagnostics.dirichlet_energy(model, train_loader.dataset, device, args.batch_size),
+                                'test': diagnostics.dirichlet_energy(model, test_loader.dataset, device, args.batch_size)}
+    if log_grad:
+        summary['grad_file'] = diag_path
     summary.update({
         'epochs_run': epochs_run,
         'early_stopped': early_stopped,
         'n_train': split['n_train'], 'n_val': split['n_val'], 'n_test': split['n_test'],
         'split_file': split['split_file'],
-        'curves_file': npz_path,
+        'curves_file': npz_path if save_curves else None,
         'checkpoint': model_save if args.save_model else None,
     })
     return summary
 
 
-def main_tu(args):
-    """TUDataset graph classification: single run, or --results over seeds (holdout) / folds (kfold)."""
-    # Flags that have no meaning on this path: say so instead of silently ignoring them.
-    for flag in ('train_size', 'test_size', 'eval_size'):
-        if getattr(args, flag) is not None:
-            print(f"WARNING: --{flag} is ignored for {args.dataset.upper()}: the whole dataset is split with "
-                  f"--split_mode / --val_frac / --test_frac / --folds.")
-    if args.pre_train is not None or args.continue_train:
-        raise SystemExit("--pre_train / --continue_train are not supported for TUDataset graph classification: "
-                         "every run trains a fresh model on its own train split and is selected on validation.")
-    if args.split_mode == 'holdout' and args.fold != 0:
-        raise SystemExit("--fold is only used with --split_mode kfold.")
-    if args.split_mode == 'kfold' and not 0 <= args.fold < args.folds:
-        raise SystemExit(f"--fold must be in [0, {args.folds - 1}].")
+TU_CLASSICAL_BASELINES = ('gin', 'gcn', 'gat', 'sage', 'trans')
 
-    # Same seed -> same curves, also on GPU (without this, CUDA runs drift apart after the first step).
-    # warn_only: an operation without a deterministic implementation warns instead of failing.
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    torch.backends.cudnn.benchmark = False
 
-    q_dev, w_shapes_dict, device = make_quantum_config(args)
-
-    if not args.results:
-        run_tu_graph(args, args.seed, args.fold, q_dev, w_shapes_dict, device)
-        return
-
-    # --results: a fresh model per seed (holdout) or per fold (kfold)
-    if args.split_mode == 'holdout':
-        runs = [(args.seed + i, 0) for i in range(args.num_seeds)]
-    else:
-        runs = [(args.seed, fold) for fold in range(args.folds)]
-
-    summaries = []
-    for seed, fold in runs:
-        summary = run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device)
-        if summary is None:   # --count_params
-            return
-        summaries.append(summary)
-
-    test_accs = [s['test_acc'] for s in summaries]
-    mean_acc = float(np.mean(test_accs))
-    std_acc = float(np.std(test_accs, ddof=1)) if len(test_accs) > 1 else None
-
-    # One JSON per (model, dataset, config): everything that defines the experiment goes into the hash.
+def tu_config(args):
+    """
+    (config, 8-character hash) of one TUDataset experiment: everything that defines it and nothing else.
+    One summary JSON per (dataset, model, config).
+    """
     not_config = ('plot', 'save_model', 'gradient', 'results', 'count_params', 'pre_train', 'continue_train',
-                  'task', 'train_size', 'test_size', 'eval_size', 'fold', 'node_qubit')
+                  'task', 'train_size', 'test_size', 'eval_size', 'fold', 'node_qubit', 'device', 'fold_ids',
+                  'log_grad', 'log_grad_every', 'log_dirichlet')      # logging only: never changes a result
     config = {k: v for k, v in sorted(vars(args).items()) if k not in not_config}
     if args.split_mode == 'holdout':
         config.pop('folds')
     else:
         config.pop('num_seeds')
         config.pop('test_frac')
+    # Options added later are left out while they have their default value,
+    # so that results made before they existed keep their hash and file name.
+    if config.get('node_feat', 'default') == 'default':
+        config.pop('node_feat', None)
+        config.pop('degree_cap', None)
+    if config.get('dropout') is None:
+        config.pop('dropout', None)
+    if config.get('grad_clip') is None:
+        config.pop('grad_clip', None)
+    if config.get('tag') is None:
+        config.pop('tag', None)
+    if config.get('num_threads') is None:
+        config.pop('num_threads', None)
+    config.pop('drop_atom_feats', None)      # main_bench.py option, not used on this path
     config_hash = hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:8]
+    return config, config_hash
+
+
+def write_tu_summary(args, summaries, device_text, run_timestamp):
+    """Mean / std of the test accuracy at the best-validation epoch over the runs, saved as JSON."""
+    test_accs = [s['test_acc'] for s in summaries]
+    mean_acc = float(np.mean(test_accs))
+    std_acc = float(np.std(test_accs, ddof=1)) if len(test_accs) > 1 else None
+    config, config_hash = tu_config(args)
 
     out = {
         'dataset': args.dataset.upper(),
@@ -867,7 +997,8 @@ def main_tu(args):
         'protocol': {
             'split_mode': args.split_mode,
             'runs': 'one per seed' if args.split_mode == 'holdout' else 'one per fold',
-            'selection': 'epoch with the best validation accuracy (ties: lower validation loss)',
+            'selection': ('epoch with the lowest validation loss' if args.select_metric == 'loss'
+                          else 'epoch with the best validation accuracy (ties: lower validation loss)'),
             'reported_metric': 'test accuracy at the best-validation epoch',
             'early_stopping_patience': args.patience,
             'max_epochs': args.epochs,
@@ -881,7 +1012,8 @@ def main_tu(args):
         'seeds': [s['seed'] for s in summaries],
         'folds': [s['fold'] for s in summaries],
         'runs': summaries,
-        'timestamp': timestamp,
+        'device': device_text,
+        'timestamp': run_timestamp,
     }
     summary_dir = os.path.join(result_dir, 'summary')
     os.makedirs(summary_dir, exist_ok=True)
@@ -895,6 +1027,97 @@ def main_tu(args):
     print(f"  per run:     {[round(a, 4) for a in test_accs]}")
     print(f"  best epochs: {out['best_epochs']}")
     print(f"Saved to {out_path}")
+    return out_path
+
+
+def check_tu_args(args):
+    """Flags that have no meaning on the TUDataset graph path: say so instead of silently ignoring them."""
+    for flag in ('train_size', 'test_size', 'eval_size'):
+        if getattr(args, flag) is not None:
+            print(f"WARNING: --{flag} is ignored for {args.dataset.upper()}: the whole dataset is split with "
+                  f"--split_mode / --val_frac / --test_frac / --folds.")
+    if args.pre_train is not None or args.continue_train:
+        raise SystemExit("--pre_train / --continue_train are not supported for TUDataset graph classification: "
+                         "every run trains a fresh model on its own train split and is selected on validation.")
+    if args.split_mode == 'holdout' and args.fold != 0:
+        raise SystemExit("--fold is only used with --split_mode kfold.")
+    if args.split_mode == 'kfold' and not 0 <= args.fold < args.folds:
+        raise SystemExit(f"--fold must be in [0, {args.folds - 1}].")
+    if getattr(args, 'dropout', None) is not None and args.model not in TU_CLASSICAL_BASELINES:
+        raise SystemExit(f"--dropout only applies to the classical baselines {TU_CLASSICAL_BASELINES}, not to '{args.model}'.")
+    if getattr(args, 'node_feat', 'default') == 'degree' and args.dataset.upper() != 'REDDIT-BINARY':
+        raise SystemExit("--node_feat degree is only for REDDIT-BINARY (the other datasets have node features).")
+    fold_ids = getattr(args, 'fold_ids', None)
+    if fold_ids is not None:
+        if not (args.results and args.split_mode == 'kfold'):
+            raise SystemExit("--fold_ids needs --results and --split_mode kfold.")
+        if any(not 0 <= f < args.folds for f in fold_ids):
+            raise SystemExit(f"--fold_ids must be in [0, {args.folds - 1}].")
+
+
+def main_tu(args):
+    """TUDataset graph classification: single run, or --results over seeds (holdout) / folds (kfold)."""
+    check_tu_args(args)
+
+    # Same seed -> same curves, also on GPU (without this, CUDA runs drift apart after the first step).
+    # warn_only: an operation without a deterministic implementation warns instead of failing.
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.benchmark = False
+
+    q_dev, w_shapes_dict, device = make_quantum_config(args)
+
+    if not args.results:
+        run_tu_graph(args, args.seed, args.fold, q_dev, w_shapes_dict, device)
+        return
+
+    # --results: a fresh model per seed (holdout) or per fold (kfold)
+    in_parts = args.fold_ids is not None      # only some folds in this process, the others run elsewhere
+    if args.split_mode == 'holdout':
+        runs = [(args.seed + i, 0) for i in range(args.num_seeds)]
+    else:
+        fold_list = sorted(set(args.fold_ids)) if in_parts else list(range(args.folds))
+        runs = [(args.seed, fold) for fold in fold_list]
+
+    _, config_hash = tu_config(args)
+    parts_dir = os.path.join(result_dir, 'summary', 'parts')
+
+    def part_path(fold):
+        return os.path.join(parts_dir, f"{args.dataset.lower()}_{args.model}_{args.split_mode}_{config_hash}_fold{fold}.json")
+
+    if in_parts and not args.count_params:
+        os.makedirs(parts_dir, exist_ok=True)
+        for _, fold in runs:      # leftovers of an earlier attempt must not be merged with this one
+            if os.path.exists(part_path(fold)):
+                os.remove(part_path(fold))
+
+    summaries = []
+    for seed, fold in runs:
+        summary = run_tu_graph(args, seed, fold, q_dev, w_shapes_dict, device)
+        if summary is None:   # --count_params
+            return
+        summaries.append(summary)
+        if in_parts:
+            tmp_path = part_path(fold) + f".tmp{os.getpid()}"
+            with open(tmp_path, 'w') as f:
+                json.dump({'summary': summary, 'device': str(device), 'timestamp': timestamp}, f)
+            os.replace(tmp_path, part_path(fold))
+
+    if not in_parts:
+        write_tu_summary(args, summaries, str(device), timestamp)
+        return
+
+    missing = [f for f in range(args.folds) if not os.path.exists(part_path(f))]
+    if missing:
+        print(f"\nFolds {fold_list} are done and saved in {parts_dir}. Folds {missing} are still missing (other processes): "
+              f"the summary JSON is written by the process that finishes last.")
+        return
+    parts = []
+    for f in range(args.folds):
+        with open(part_path(f)) as fh:
+            parts.append(json.load(fh))
+    print(f"\nAll {args.folds} folds exist: merging them into the summary.")
+    write_tu_summary(args, [p['summary'] for p in parts],
+                     '+'.join(sorted({p['device'] for p in parts})), max(p['timestamp'] for p in parts))
 
 
 def main(args):
@@ -907,4 +1130,5 @@ def main(args):
 
 if __name__ == "__main__":
     args = get_args()
+    apply_num_threads(args)
     main(args)

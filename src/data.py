@@ -352,12 +352,37 @@ def random_split(data, train_ratio=0.6, val_ratio=0.2, seed=42):
 TU_GRAPH_DATASETS = ('MUTAG', 'ENZYMES', 'PROTEINS', 'REDDIT-BINARY')
 
 
-def _load_tu_dataset(name, path='../data'):
-    """TUDataset in its original (unshuffled) order, so indices are stable."""
+class ClippedOneHotDegree(object):
+    """
+    Node feature for graphs without node features: one-hot of min(degree, cap), size cap + 1.
+    Depends only on the graph itself (no dataset statistics), so it cannot leak across splits.
+    """
+    def __init__(self, cap=128):
+        self.cap = int(cap)
+
+    def __call__(self, data):
+        deg = torch.bincount(data.edge_index[1], minlength=data.num_nodes).clamp(max=self.cap)
+        data.x = torch.nn.functional.one_hot(deg, self.cap + 1).to(torch.float)
+        return data
+
+
+def _load_tu_dataset(name, path='../data', node_feat='default', degree_cap=128):
+    """
+    TUDataset in its original (unshuffled) order, so indices are stable.
+    node_feat: 'default' = the dataset's own features (REDDIT-BINARY: constant 1);
+               'degree'  = one-hot node degree clipped at `degree_cap` (REDDIT-BINARY only).
+    """
     name = name.upper()
     if name not in TU_GRAPH_DATASETS:
         raise ValueError(f"'{name}' is not a TUDataset graph-classification dataset {TU_GRAPH_DATASETS}.")
-    transform = ConstantX() if name == 'REDDIT-BINARY' else None
+    if node_feat == 'default':
+        transform = ConstantX() if name == 'REDDIT-BINARY' else None
+    elif node_feat == 'degree':
+        if name != 'REDDIT-BINARY':
+            raise ValueError(f"node_feat='degree' is only for datasets without node features (REDDIT-BINARY), not {name}.")
+        transform = ClippedOneHotDegree(degree_cap)
+    else:
+        raise ValueError(f"Unknown node_feat '{node_feat}' (use 'default' or 'degree').")
     return TUDataset(os.path.join(path, 'TUDataset'), name=name, transform=transform)
 
 
@@ -447,13 +472,16 @@ def get_tu_splits(name, labels, seed, mode='holdout', n_folds=10, val_frac=0.1, 
     splits = dict(config)
     splits['folds'] = make_tu_splits(labels, seed, mode, n_folds, val_frac, test_frac)
     os.makedirs(split_dir, exist_ok=True)
-    with open(path, 'w') as f:
+    tmp_path = f"{path}.tmp{os.getpid()}"      # atomic: parallel processes may create the same file
+    with open(tmp_path, 'w') as f:
         json.dump(splits, f)
+    os.replace(tmp_path, path)
     return splits, path
 
 
 def load_tu_graph_split(name, path='../data', seed=0, mode='holdout', fold=0, n_folds=10,
-                        val_frac=0.1, test_frac=0.1, batch_size=32, split_dir='../results/splits'):
+                        val_frac=0.1, test_frac=0.1, batch_size=32, split_dir='../results/splits',
+                        node_feat='default', degree_cap=128):
     """
     TUDataset graph classification with a saved, stratified, seed-driven split.
 
@@ -462,7 +490,7 @@ def load_tu_graph_split(name, path='../data', seed=0, mode='holdout', fold=0, n_
       - the train loader is reshuffled every epoch with its own generator seeded by `seed`
       - info: {'split_file', 'fold', 'n_train', 'n_val', 'n_test', 'train', 'val', 'test'}
     """
-    dataset = _load_tu_dataset(name, path)
+    dataset = _load_tu_dataset(name, path, node_feat=node_feat, degree_cap=degree_cap)
     labels = dataset.y.view(-1).tolist()
     splits, split_path = get_tu_splits(name, labels, seed, mode, n_folds, val_frac, test_frac, split_dir)
 

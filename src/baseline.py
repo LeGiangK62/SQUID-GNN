@@ -123,7 +123,7 @@ class GraphSAGE_Node(torch.nn.Module):
 #         return self.net(x)
 
 class GIN_Graph(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, num_layers):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, dropout=None):
         super().__init__()
         self.convs = nn.ModuleList()
         for i in range(num_layers):
@@ -133,7 +133,7 @@ class GIN_Graph(nn.Module):
             mlp = MLP([in_channels if i==0 else hidden_channels,
                        hidden_channels, hidden_channels])
             self.convs.append(GINConv(nn=mlp, train_eps=False))
-        self.dropout = nn.Dropout(0.5)
+        self.dropout = nn.Dropout(0.5 if dropout is None else dropout)   # None = this model's default
         self.lin1 = nn.Linear(hidden_channels, hidden_channels)
         self.classifier = nn.Linear(hidden_channels, out_channels)
 
@@ -143,18 +143,20 @@ class GIN_Graph(nn.Module):
         x = global_add_pool(x, batch)
         x = F.relu(self.lin1(x))
         x = self.dropout(x)
-        return F.log_softmax(self.classifier(x), dim=-1)
-        # return self.classifier(x)
+        out = self.classifier(x)
+        if getattr(self, 'raw_output', False):   # regression (main_bench.py): no log_softmax
+            return out
+        return F.log_softmax(out, dim=-1)
     
 class GCN_Graph(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, num_layers):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, dropout=None):
         super().__init__()
         self.convs = nn.ModuleList()
         for i in range(num_layers):
             in_dim = in_channels if i == 0 else hidden_channels
             self.convs.append(GCNConv(in_dim,hidden_channels))
         # self.conv1 = GCNConv(18, 64, 6)
-        self.dropout = nn.Dropout(0.2)
+        self.dropout = nn.Dropout(0.2 if dropout is None else dropout)   # None = this model's default
         self.classifier = nn.Linear(hidden_channels, out_channels)
 
     def forward(self, x, edge_attr, edge_index, batch=None):
@@ -163,16 +165,18 @@ class GCN_Graph(nn.Module):
             x = self.dropout(x)
         x = global_add_pool(x, batch)
         x = self.classifier(x)
+        if getattr(self, 'raw_output', False):   # regression (main_bench.py): no log_softmax
+            return x
         return F.log_softmax(x, dim = 1)
     
 class GAT_Graph(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, heads=1):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, heads=1, dropout=None):
         super().__init__()
         self.convs = nn.ModuleList()
         for i in range(num_layers):
             in_dim = in_channels if i == 0 else hidden_channels * heads
             self.convs.append(GATConv(in_dim, hidden_channels, heads=heads))
-        self.dropout = nn.Dropout(0.1)
+        self.dropout = nn.Dropout(0.1 if dropout is None else dropout)   # None = this model's default
         self.classifier = nn.Linear(hidden_channels * heads, out_channels)
 
     def forward(self, x, edge_attr, edge_index, batch=None):
@@ -184,13 +188,13 @@ class GAT_Graph(nn.Module):
 
 
 class GraphSAGE_Graph(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, num_layers):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, dropout=None):
         super().__init__()
         self.convs = nn.ModuleList()
         for i in range(num_layers):
             in_dim = in_channels if i == 0 else hidden_channels
             self.convs.append(SAGEConv(in_dim, hidden_channels))
-        self.dropout = nn.Dropout(0.1)
+        self.dropout = nn.Dropout(0.1 if dropout is None else dropout)   # None = this model's default
         self.classifier = nn.Linear(hidden_channels, out_channels)
 
     def forward(self, x, edge_attr, edge_index, batch=None):
@@ -202,13 +206,13 @@ class GraphSAGE_Graph(nn.Module):
     
     
 class Transformer_Graph(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, heads=1):
+    def __init__(self, in_channels, hidden_channels, out_channels, num_layers, heads=1, dropout=None):
         super().__init__()
         self.convs = nn.ModuleList()
         for i in range(num_layers):
             in_dim = in_channels if i == 0 else hidden_channels * heads
             self.convs.append(TransformerConv(in_dim, hidden_channels, heads=heads))
-        self.dropout = nn.Dropout(0.1)
+        self.dropout = nn.Dropout(0.1 if dropout is None else dropout)   # None = this model's default
         self.classifier = nn.Linear(hidden_channels * heads, out_channels)
 
     def forward(self, x, edge_attr, edge_index, batch=None):
@@ -289,11 +293,10 @@ class GNN_Node(nn.Module):
 
     def forward(self, x, edge_attr, edge_index, batch=None):
         for conv in self.convs:
-            x = conv(x, edge_index)
-        x = F.relu(x)
+            x = F.relu(conv(x, edge_index))     # non-linearity after every layer, not only the last one
         x = self.dropout(x)
         return self.classifier(x)
-    
+
 # Heterogeneous Graph
 
 class HeteroGNN_Node(nn.Module):
@@ -378,8 +381,9 @@ class QuantumMLP_Amplitude(nn.Module):
         amps = self.to32(x)         
         amps = torch.tanh(amps)
 
-        q_out = torch.stack([self.qlayer(a) for a in amps], dim=0)
-        return self.post(q_out)  
+        # one batched circuit call (PennyLane broadcasting) instead of one call per node: same outputs, ~100x faster
+        q_out = self.qlayer(amps)
+        return self.post(q_out)
 
 class HQGNN_Graph(nn.Module):
     def __init__(self, in_channels, hidden_channels, out_channels, num_layers,
@@ -408,7 +412,10 @@ class HQGNN_Graph(nn.Module):
         x = global_add_pool(x, batch)
         x = F.relu(self.lin1(x))
         x = self.dropout(x)
-        return F.log_softmax(self.classifier(x), dim=-1)
+        out = self.classifier(x)
+        if getattr(self, 'raw_output', False):   # regression (main_bench.py): no log_softmax
+            return out
+        return F.log_softmax(out, dim=-1)
     
 
 class QuantumMLP_Amp32(nn.Module):
@@ -449,7 +456,8 @@ class QuantumMLP_Amp32(nn.Module):
     def forward(self, x):
         amps = self.to32(x)            
         amps = torch.tanh(amps)
-        q_out = torch.stack([self.qlayer(a) for a in amps], dim=0) 
+        # one batched circuit call (PennyLane broadcasting) instead of one call per node: same outputs, ~100x faster
+        q_out = self.qlayer(amps)
         return self.post(q_out)
 
 

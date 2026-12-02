@@ -8,3 +8,9 @@ src/model_gradients.txt
 .claude
 .github
 .vscode
+
+# Python cache everywhere
+__pycache__/
+
+# IBM notebooks containing API credentials — never commit (copied via rsync instead)
+src/IBM_Giang*.ipynb

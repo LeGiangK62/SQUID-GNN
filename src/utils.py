@@ -52,7 +52,7 @@ def star_subgraph(adjacency_matrix, subgraph_size=4):
     return subgraph_indices
 
 
-def train_graph(model, optimizer, loader, criterion, device):
+def train_graph(model, optimizer, loader, criterion, device, grad_clip=None):
     model.train()
     is_bce = isinstance(criterion, torch.nn.BCEWithLogitsLoss)
     total_loss = 0
@@ -65,6 +65,8 @@ def train_graph(model, optimizer, loader, criterion, device):
         else:
             loss = criterion(out, data.y)
         loss.backward()
+        if grad_clip is not None:      # clip the global gradient norm (off by default)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
         total_loss += float(loss) * data.num_graphs
     return total_loss / len(loader.dataset)
